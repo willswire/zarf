@@ -14,7 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/zarf-dev/zarf/src/pkg/logger"
 	"github.com/zarf-dev/zarf/src/pkg/state"
-	"github.com/zarf-dev/zarf/src/pkg/zoci"
+	"github.com/zarf-dev/zarf/src/pkg/zoci/v2"
 
 	"github.com/spf13/viper"
 	"github.com/zarf-dev/zarf/src/config"
@@ -105,6 +105,7 @@ const (
 	VPkgCreateSbomOutput           = "package.create.sbom_output"
 	VPkgCreateSkipSbom             = "package.create.skip_sbom"
 	VPkgCreateMaxPackageSize       = "package.create.max_package_size"
+	VPkgCreateMaxChunkSize         = "package.create.max_chunk_size"
 	VPkgCreateSigningKey           = "package.create.signing_key"
 	VPkgCreateSigningKeyPassword   = "package.create.signing_key_password"
 	VPkgCreateKeyless              = "package.create.keyless"
@@ -135,6 +136,8 @@ const (
 	// Package publish config keys
 
 	VPkgPublishRetries              = "package.publish.retries"
+	VPkgPublishMaxChunkSize         = "package.publish.max_chunk_size"
+	VPkgPublishMaxLayerSize         = "package.publish.max_layer_size"
 	VPkgPublishWithBuildMachineInfo = "package.publish.with_build_machine_info"
 
 	// Package sign config keys

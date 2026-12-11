@@ -25,7 +25,7 @@ import (
 	"github.com/spf13/viper"
 	internalv1alpha1 "github.com/zarf-dev/zarf/src/internal/api/v1alpha1"
 	"github.com/zarf-dev/zarf/src/pkg/helpers"
-	"oras.land/oras-go/v2/registry"
+	"github.com/zarf-dev/zarf/src/pkg/oci/ref"
 
 	"github.com/zarf-dev/zarf/src/api"
 	"github.com/zarf-dev/zarf/src/api/convert"
@@ -45,7 +45,7 @@ import (
 	"github.com/zarf-dev/zarf/src/pkg/signing"
 	"github.com/zarf-dev/zarf/src/pkg/state"
 	"github.com/zarf-dev/zarf/src/pkg/utils"
-	"github.com/zarf-dev/zarf/src/pkg/zoci"
+	"github.com/zarf-dev/zarf/src/pkg/zoci/v2"
 )
 
 func newPackageCommand(architecture *architectureOptions) *cobra.Command {
@@ -220,6 +220,7 @@ type packageCreateOptions struct {
 	sbomOutput              string
 	skipSBOM                bool
 	maxPackageSizeMB        int
+	maxChunkSizeMB          int
 	registryOverrides       []string
 	flavor                  string
 	ociConcurrency          int
@@ -255,6 +256,7 @@ func newPackageCreateCommand(v *viper.Viper, architecture *architectureOptions) 
 	cmd.Flags().StringVar(&o.sbomOutput, "sbom-out", v.GetString(VPkgCreateSbomOutput), lang.CmdPackageCreateFlagSbomOut)
 	cmd.Flags().BoolVar(&o.skipSBOM, "skip-sbom", v.GetBool(VPkgCreateSkipSbom), lang.CmdPackageCreateFlagSkipSbom)
 	cmd.Flags().IntVarP(&o.maxPackageSizeMB, "max-package-size", "m", v.GetInt(VPkgCreateMaxPackageSize), lang.CmdPackageCreateFlagMaxPackageSize)
+	cmd.Flags().IntVar(&o.maxChunkSizeMB, "max-chunk-size", v.GetInt(VPkgCreateMaxChunkSize), lang.CmdPackageCreateFlagMaxChunkSize)
 	cmd.Flags().StringSliceVar(&o.registryOverrides, "registry-override", GetStringSlice(v, VPkgCreateRegistryOverride), lang.CmdPackageCreateFlagRegistryOverride)
 	cmd.Flags().StringVarP(&o.flavor, "flavor", "f", v.GetString(VPkgCreateFlavor), lang.CmdPackageCreateFlagFlavor)
 	cmd.Flags().BoolVar(&o.skipVersionCheck, "skip-version-check", false, "Ignore version requirements when deploying the package")
@@ -333,6 +335,13 @@ func (o *packageCreateOptions) run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if o.maxChunkSizeMB < 0 {
+		return errors.New("--max-chunk-size cannot be negative")
+	}
+	if o.maxChunkSizeMB != 0 && !helpers.IsOCIURL(o.output) {
+		return errors.New("--max-chunk-size requires an oci:// output")
+	}
+
 	v := getViper()
 	signOpts := o.buildSignBlobOptions(cmd, v, VPkgCreateTlogUpload, false, o.confirm)
 	if signOpts != nil {
@@ -369,6 +378,7 @@ func (o *packageCreateOptions) run(cmd *cobra.Command, args []string) error {
 		SignBlobOptions:         signOpts,
 		SetVariables:            o.setVariables,
 		MaxPackageSizeMB:        o.maxPackageSizeMB,
+		MaxChunkSizeMB:          o.maxChunkSizeMB,
 		SBOMOut:                 o.sbomOutput,
 		SkipSBOM:                o.skipSBOM,
 		OCIConcurrency:          o.ociConcurrency,
@@ -1812,6 +1822,8 @@ type packagePublishOptions struct {
 	flavor               string
 	retries              int
 	ociConcurrency       int
+	maxChunkSizeMB       int
+	maxLayerSizeMB       int
 	skipVersionCheck     bool
 	withBuildMachineInfo bool
 	tag                  string
@@ -1836,6 +1848,8 @@ func newPackagePublishCommand(v *viper.Viper, architecture *architectureOptions)
 	cmd.Flags().IntVar(&o.ociConcurrency, "oci-concurrency", v.GetInt(VPkgOCIConcurrency), lang.CmdPackageFlagConcurrency)
 	cmd.Flags().StringVarP(&o.flavor, "flavor", "f", v.GetString(VPkgCreateFlavor), lang.CmdPackagePublishFlagFlavor)
 	cmd.Flags().IntVar(&o.retries, "retries", v.GetInt(VPkgPublishRetries), lang.CmdPackageFlagRetries)
+	cmd.Flags().IntVar(&o.maxChunkSizeMB, "max-chunk-size", v.GetInt(VPkgPublishMaxChunkSize), lang.CmdPackagePublishFlagMaxChunkSize)
+	cmd.Flags().IntVar(&o.maxLayerSizeMB, "max-layer-size", v.GetInt(VPkgPublishMaxLayerSize), lang.CmdPackagePublishFlagMaxLayerSize)
 	cmd.Flags().StringVarP(&o.tag, "tag", "t", "", lang.CmdPackagePublishFlagTag)
 	cmd.Flags().BoolVar(&o.skipVersionCheck, "skip-version-check", false, "Ignore version requirements when publishing the package")
 	_ = cmd.Flags().MarkHidden("skip-version-check")
@@ -1848,7 +1862,7 @@ func newPackagePublishCommand(v *viper.Viper, architecture *architectureOptions)
 
 func (o *packagePublishOptions) run(cmd *cobra.Command, args []string) error {
 	packageSource := args[0]
-	packageDestination := zoci.NormalizeOCISource(args[1])
+	packageDestination := args[1]
 	ctx := cmd.Context()
 	l := logger.From(ctx)
 	v := getViper()
@@ -1857,19 +1871,23 @@ func (o *packagePublishOptions) run(cmd *cobra.Command, args []string) error {
 		packageSource = zoci.NormalizeOCISource(packageSource)
 	}
 
-	if !helpers.IsOCIURL(packageDestination) {
+	if strings.Contains(packageDestination, "://") && !helpers.IsOCIURL(packageDestination) {
 		return errors.New("registry must be a valid OCI reference")
 	}
 
-	// Destination Repository
-	parts := strings.Split(strings.TrimPrefix(packageDestination, helpers.OCIURLPrefix), "/")
-	dstRef := registry.Reference{
-		Registry:   parts[0],
-		Repository: strings.Join(parts[1:], "/"),
+	if o.maxChunkSizeMB < 0 {
+		return errors.New("--max-chunk-size cannot be negative")
 	}
-	err := dstRef.ValidateRegistry()
+	if o.maxLayerSizeMB < 0 {
+		return errors.New("--max-layer-size cannot be negative")
+	}
+	if o.maxLayerSizeMB != 0 && helpers.IsOCIURL(packageSource) {
+		return errors.New("--max-layer-size cannot be used when publishing from an OCI source, which keeps the source layers")
+	}
+
+	destination, err := ref.ParseNamespace(packageDestination)
 	if err != nil {
-		return err
+		return fmt.Errorf("invalid publishing destination: %w", err)
 	}
 
 	cachePath, err := getCachePath(ctx)
@@ -1877,18 +1895,20 @@ func (o *packagePublishOptions) run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	destinationTLS, err := o.destinationRegistryTLS.readForOCI(packageDestination)
+	destinationTLS, err := o.destinationRegistryTLS.readForOCI(helpers.OCIURLPrefix + destination.String())
 	if err != nil {
 		return fmt.Errorf("destination registry: %w", err)
 	}
 
-	// Skeleton package - call PublishSkeleton
+	// Publish a skeleton from a package definition.
 	if isSkeletonPackage {
 		skeletonOpts := packager.PublishSkeletonOptions{
 			DestinationRegistryTLS: destinationTLS,
 			Architecture:           o.selectedArchitecture(),
 			OCIConcurrency:         o.ociConcurrency,
 			Retries:                o.retries,
+			MaxChunkSizeMB:         o.maxChunkSizeMB,
+			MaxLayerSizeMB:         o.maxLayerSizeMB,
 			RemoteOptions:          defaultRemoteOptions(),
 			CachePath:              cachePath,
 			Flavor:                 o.flavor,
@@ -1896,7 +1916,7 @@ func (o *packagePublishOptions) run(cmd *cobra.Command, args []string) error {
 			WithBuildMachineInfo:   o.withBuildMachineInfo,
 			Tag:                    o.tag,
 		}
-		pkgRef, err := packager.PublishSkeleton(ctx, packageSource, dstRef, skeletonOpts)
+		pkgRef, err := packager.PublishSkeletonToRegistry(ctx, packageSource, destination, skeletonOpts)
 		if err != nil {
 			return err
 		}
@@ -1922,26 +1942,21 @@ func (o *packagePublishOptions) run(cmd *cobra.Command, args []string) error {
 			Architecture:           o.selectedArchitecture(),
 			RemoteOptions:          defaultRemoteOptions(),
 			Retries:                o.retries,
+			MaxChunkSizeMB:         o.maxChunkSizeMB,
 		}
 
 		// source registry reference
-		trimmed := strings.TrimPrefix(packageSource, helpers.OCIURLPrefix)
-		srcRef, err := registry.ParseReference(trimmed)
+		srcRef, err := ref.Parse(packageSource)
 		if err != nil {
 			return err
 		}
 
-		// Grab the package name and append it to the ref.repository to ensure package name and tag/digest match
-		srcRepoParts := strings.Split(srcRef.Repository, "/")
-		srcPackageName := srcRepoParts[len(srcRepoParts)-1]
-
-		dstRef.Repository = path.Join(dstRef.Repository, srcPackageName)
-		dstRef.Reference = srcRef.Reference
-		if o.tag != "" {
-			dstRef.Reference = o.tag
+		dstRef, err := ref.NewReference(destination.Registry(), path.Join(destination.Path(), path.Base(srcRef.Repository())), o.tag, "")
+		if err != nil {
+			return fmt.Errorf("failed to validate destination registry: %w", err)
 		}
 
-		return packager.PublishFromOCI(ctx, srcRef, dstRef, ociOpts)
+		return packager.CopyPackageToRegistry(ctx, srcRef, dstRef, ociOpts)
 	}
 
 	// Establish default stance
@@ -1967,24 +1982,26 @@ func (o *packagePublishOptions) run(cmd *cobra.Command, args []string) error {
 	publishPackageOpts := packager.PublishPackageOptions{
 		OCIConcurrency: o.ociConcurrency,
 		Retries:        o.retries,
+		MaxChunkSizeMB: o.maxChunkSizeMB,
+		MaxLayerSizeMB: o.maxLayerSizeMB,
 		RemoteOptions:  defaultRemoteOptions(),
 		RegistryTLS:    destinationTLS,
 		Tag:            o.tag,
 	}
 
-	_, err = packager.PublishPackage(ctx, pkgLayout, dstRef, publishPackageOpts)
+	_, err = packager.PublishPackageToRegistry(ctx, pkgLayout, destination, publishPackageOpts)
 	return err
 }
 
 // printSkeletonImportExample prints components that import each component from the published skeleton.
 // It reads the definition back from the registry so it matches what was published without resolving imports again.
-func printSkeletonImportExample(ctx context.Context, pkgRef registry.Reference, remoteOpts zoci.RemoteClientOptions) error {
+func printSkeletonImportExample(ctx context.Context, pkgRef ref.Reference, remoteOpts zoci.RemoteClientOptions) error {
 	l := logger.From(ctx)
-	remote, err := zoci.NewRemote(ctx, pkgRef.String(), zoci.PlatformForSkeleton(), remoteOpts)
+	remote, err := zoci.NewRemote(ctx, pkgRef, zoci.PlatformForArch(v1alpha1.SkeletonArch), remoteOpts)
 	if err != nil {
 		return fmt.Errorf("unable to create remote for %s: %w", pkgRef, err)
 	}
-	pkg, err := remote.FetchZarfYAML(ctx)
+	pkg, err := remote.FetchPackageDefinition(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to fetch the published package definition: %w", err)
 	}
@@ -1999,7 +2016,7 @@ func printSkeletonImportExample(ctx context.Context, pkgRef registry.Reference, 
 // skeletonImportExample returns components that import each component of pkg from the skeleton published at ref,
 // converted to v1alpha1 for user-facing serialization. Skeletons are v1alpha1-only, so this does not branch on
 // apiVersion like packageForDisplay.
-func skeletonImportExample(pkg api.Package, ref registry.Reference) []v1alpha1.ZarfComponent {
+func skeletonImportExample(pkg api.Package, ref ref.Reference) []v1alpha1.ZarfComponent {
 	ex := api.Package{Components: make([]api.Component, 0, len(pkg.Components))}
 	for _, c := range pkg.Components {
 		ex.Components = append(ex.Components, api.Component{
@@ -2159,25 +2176,24 @@ func (o *packageSignOptions) run(cmd *cobra.Command, args []string) error {
 		if helpers.IsOCIURL(packageSource) {
 			// For OCI sources, default to publishing back to the same OCI location
 			// Extract the repository portion (without package name and tag) from source
-			trimmed := strings.TrimPrefix(packageSource, helpers.OCIURLPrefix)
-			srcRef, err := registry.ParseReference(trimmed)
+			srcRef, err := ref.Parse(packageSource)
 			if err != nil {
 				return fmt.Errorf("failed to parse source OCI reference: %w", err)
 			}
-			if srcRef.ValidateReferenceAsTag() == nil {
-				publishTag = srcRef.Reference
+			if srcRef.Digest() == "" {
+				publishTag = srcRef.Tag()
 			}
 
 			// Extract repository path without the package name
 			// e.g., "registry.com/namespace/package:tag" -> "registry.com/namespace"
-			repoParts := strings.Split(srcRef.Repository, "/")
+			repoParts := strings.Split(srcRef.Repository(), "/")
 			if len(repoParts) > 1 {
 				// Remove the last part (package name)
 				repoPath := strings.Join(repoParts[:len(repoParts)-1], "/")
-				outputDest = helpers.OCIURLPrefix + srcRef.Registry + "/" + repoPath
+				outputDest = helpers.OCIURLPrefix + srcRef.Registry() + "/" + repoPath
 			} else {
 				// Package is directly under registry (no namespace)
-				outputDest = helpers.OCIURLPrefix + srcRef.Registry
+				outputDest = helpers.OCIURLPrefix + srcRef.Registry()
 			}
 		} else {
 			// For file sources, use the same directory as the source
@@ -2248,13 +2264,12 @@ func (o *packageSignOptions) run(cmd *cobra.Command, args []string) error {
 	}
 
 	if helpers.IsOCIURL(outputDest) {
-		var dstRef registry.Reference
-		dstRef.Registry, dstRef.Repository, _ = strings.Cut(strings.TrimPrefix(outputDest, helpers.OCIURLPrefix), "/")
-		if err := dstRef.ValidateRegistry(); err != nil {
+		destination, err := ref.ParseNamespace(outputDest)
+		if err != nil {
 			return fmt.Errorf("invalid destination OCI reference: %w", err)
 		}
 		l.Info("signing and publishing package to OCI registry", "destination", outputDest)
-		_, err = packager.PublishPackage(ctx, pkgLayout, dstRef, packager.PublishPackageOptions{
+		_, err = packager.PublishPackageToRegistry(ctx, pkgLayout, destination, packager.PublishPackageOptions{
 			OCIConcurrency: o.ociConcurrency,
 			Retries:        o.retries,
 			RemoteOptions:  defaultRemoteOptions(),
